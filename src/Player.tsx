@@ -1,4 +1,3 @@
-
 import { useEffect, useMemo, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import { useAnimations, useGLTF } from "@react-three/drei";
@@ -19,6 +18,17 @@ type PlayerProps = {
   cameraLook?: CameraLookRef;
 };
 
+// Tuning
+const WALK_SPEED = 4.2;
+const RUN_SPEED = 7.5;
+const RUN_JOYSTICK_THRESHOLD = 0.85; // push joystick near the edge to run
+const WALK_ANIM_BASE_SPEED = 1.6; // world speed the walk clip looks right at
+const RUN_ANIM_BASE_SPEED = 4.5; // world speed the run clip looks right at
+// If your model walks backwards, change to Math.PI.
+const MODEL_FACING_OFFSET = 0;
+
+const UP = new THREE.Vector3(0, 1, 0);
+
 export default function Player({
   cameraMode,
   joystick,
@@ -28,10 +38,12 @@ export default function Player({
   const keys = useRef<Record<string, boolean>>({});
   const currentAction = useRef<THREE.AnimationAction | null>(null);
   const velocity = useRef(new THREE.Vector3());
-  
-const cameraForward = useRef(new THREE.Vector3());
-const cameraRight = useRef(new THREE.Vector3());
-const desiredVelocity = useRef(new THREE.Vector3());
+  const desiredVelocity = useRef(new THREE.Vector3());
+  const forward = useRef(new THREE.Vector3());
+  const right = useRef(new THREE.Vector3());
+  const camPos = useRef(new THREE.Vector3());
+  const camTarget = useRef(new THREE.Vector3());
+  const targetQuat = useRef(new THREE.Quaternion());
 
   const { camera } = useThree();
 
@@ -52,11 +64,9 @@ const desiredVelocity = useRef(new THREE.Vector3());
     const down = (event: KeyboardEvent) => {
       keys.current[event.code] = true;
     };
-
     const up = (event: KeyboardEvent) => {
       keys.current[event.code] = false;
     };
-
     const clear = () => {
       keys.current = {};
     };
@@ -72,161 +82,156 @@ const desiredVelocity = useRef(new THREE.Vector3());
     };
   }, []);
 
-  useFrame((_, delta) => {
+  useFrame((_, rawDelta) => {
     if (!player.current) return;
 
+    // Clamp delta so tab switches / lag spikes don't teleport the player.
+    const delta = Math.min(rawDelta, 0.05);
     const character = player.current;
-const yaw = cameraLook?.current.yaw ?? character.rotation.y;
-const pitch = cameraLook?.current.pitch ?? 0.34;
 
-// Get the camera's actual horizontal forward direction.
-camera.getWorldDirection(cameraForward.current);
-cameraForward.current.y = 0;
-cameraForward.current.normalize();
+    const yaw = cameraLook?.current.yaw ?? 0;
+    const pitch = cameraLook?.current.pitch ?? 0.34;
 
-// Calculate the camera's horizontal right direction.
-cameraRight.current
-  .crossVectors(cameraForward.current, new THREE.Vector3(0, 1, 0))
-  .normalize();
+    // Camera-relative axes built from yaw (stable, no camera-lerp drift).
+    // Third-person camera sits at (+sin yaw, +cos yaw) behind the player,
+    // so "forward" (away from the camera) is (-sin yaw, -cos yaw).
+    forward.current.set(-Math.sin(yaw), 0, -Math.cos(yaw));
+    right.current.crossVectors(forward.current, UP).normalize();
 
-// Read keyboard and joystick input.
-let inputX =
-  (keys.current.KeyD || keys.current.ArrowRight ? 1 : 0) -
-  (keys.current.KeyA || keys.current.ArrowLeft ? 1 : 0) +
-  joystick.current.x;
+    // Keyboard + joystick input.
+    let inputX =
+      (keys.current.KeyD || keys.current.ArrowRight ? 1 : 0) -
+      (keys.current.KeyA || keys.current.ArrowLeft ? 1 : 0) +
+      joystick.current.x;
 
-let inputForward =
-  (keys.current.KeyW || keys.current.ArrowUp ? 1 : 0) -
-  (keys.current.KeyS || keys.current.ArrowDown ? 1 : 0) -
-  joystick.current.y;
+    let inputForward =
+      (keys.current.KeyW || keys.current.ArrowUp ? 1 : 0) -
+      (keys.current.KeyS || keys.current.ArrowDown ? 1 : 0) -
+      joystick.current.y; // screen-down is +y, so invert
 
-// Prevent diagonal movement from being faster.
-const inputLength = Math.hypot(inputX, inputForward);
+    // No faster diagonals.
+    const inputLength = Math.hypot(inputX, inputForward);
+    if (inputLength > 1) {
+      inputX /= inputLength;
+      inputForward /= inputLength;
+    }
+    const inputMagnitude = Math.min(inputLength, 1);
 
-if (inputLength > 1) {
-  inputX /= inputLength;
-  inputForward /= inputLength;
-}
+    // Run with Shift (desktop) or by pushing the joystick near its edge (phone).
+    const running =
+      keys.current.ShiftLeft ||
+      keys.current.ShiftRight ||
+      inputMagnitude > RUN_JOYSTICK_THRESHOLD;
 
-const inputMagnitude = Math.min(inputLength, 1);
+    // Analog speed: light push = slow walk, full push = faster.
+    const maxSpeed = running ? RUN_SPEED : WALK_SPEED;
+    const targetSpeed = maxSpeed * (running ? 1 : Math.max(inputMagnitude, 0));
 
-const running =
-  keys.current.ShiftLeft || keys.current.ShiftRight;
+    desiredVelocity.current
+      .copy(right.current)
+      .multiplyScalar(inputX)
+      .addScaledVector(forward.current, inputForward);
 
-const maxSpeed = running ? 7.5 : 4.2;
+    if (desiredVelocity.current.lengthSq() > 0) {
+      desiredVelocity.current.normalize().multiplyScalar(targetSpeed);
+    }
 
-// Build movement direction from camera forward and right.
-desiredVelocity.current
-  .copy(cameraRight.current)
-  .multiplyScalar(inputX)
-  .addScaledVector(cameraForward.current, inputForward)
-  .multiplyScalar(maxSpeed);
+    // Smooth acceleration / deceleration.
+    const acceleration = inputMagnitude > 0 ? 12 : 16;
+    velocity.current.lerp(
+      desiredVelocity.current,
+      1 - Math.exp(-acceleration * delta)
+    );
 
-// Smooth acceleration and deceleration.
-const acceleration = inputMagnitude > 0 ? 12 : 16;
+    character.position.x = THREE.MathUtils.clamp(
+      character.position.x + velocity.current.x * delta,
+      -20,
+      20
+    );
+    character.position.z = THREE.MathUtils.clamp(
+      character.position.z + velocity.current.z * delta,
+      -24,
+      24
+    );
 
-velocity.current.lerp(
-  desiredVelocity.current,
-  1 - Math.exp(-acceleration * delta)
-);
+    const currentSpeed = velocity.current.length();
+    const moving = currentSpeed > 0.15;
 
-// Move the character using the smoothed velocity.
-character.position.x += velocity.current.x * delta;
-character.position.z += velocity.current.z * delta;
+    // Animation selection + speed sync (reduces foot sliding).
+    const nextAction = moving
+      ? running
+        ? actions.run ?? actions.walk
+        : actions.walk
+      : actions.idle;
 
-// Keep the character inside the current playable area.
-character.position.x = THREE.MathUtils.clamp(
-  character.position.x,
-  -20,
-  20
-);
+    if (nextAction && currentAction.current !== nextAction) {
+      currentAction.current?.fadeOut(0.2);
+      nextAction.reset().fadeIn(0.2).play();
+      currentAction.current = nextAction;
+    }
 
-character.position.z = THREE.MathUtils.clamp(
-  character.position.z,
-  -24,
-  24
-);
+    if (currentAction.current && moving) {
+      const base =
+        currentAction.current === actions.run
+          ? RUN_ANIM_BASE_SPEED
+          : WALK_ANIM_BASE_SPEED;
+      currentAction.current.timeScale = THREE.MathUtils.clamp(
+        currentSpeed / base,
+        0.5,
+        1.6
+      );
+    } else if (currentAction.current) {
+      currentAction.current.timeScale = 1;
+    }
 
-// Determine whether the character is actually moving.
-const currentSpeed = velocity.current.length();
-const moving = currentSpeed > 0.15;
+    // Face the direction of travel. Assumes the model's front is +Z.
+    if (moving) {
+      const targetRotation =
+        Math.atan2(velocity.current.x, velocity.current.z) +
+        MODEL_FACING_OFFSET;
+      targetQuat.current.setFromAxisAngle(UP, targetRotation);
+      character.quaternion.slerp(
+        targetQuat.current,
+        1 - Math.exp(-10 * delta)
+      );
+    }
 
-// Select the appropriate animation.
-const nextAction = moving
-  ? running
-    ? actions.run
-    : actions.walk
-  : actions.idle;
-
-if (nextAction && currentAction.current !== nextAction) {
-  currentAction.current?.fadeOut(0.2);
-  nextAction.reset().fadeIn(0.2).play();
-  currentAction.current = nextAction;
-}
-
-// Smoothly rotate the character toward its movement direction.
-if (moving) {
-  const targetRotation = Math.atan2(
-    -velocity.current.x,
-    -velocity.current.z
-  );
-
-  const targetQuaternion = new THREE.Quaternion().setFromAxisAngle(
-    new THREE.Vector3(0, 1, 0),
-    targetRotation
-  );
-
-  character.quaternion.slerp(
-    targetQuaternion,
-    1 - Math.exp(-10 * delta)
-  );
-}
-
+    // Camera.
     if (cameraMode === "third") {
       character.visible = true;
 
       const distance = 6;
       const horizontalDistance = distance * Math.cos(pitch);
 
-      const cameraPosition = new THREE.Vector3(
+      camPos.current.set(
         character.position.x + Math.sin(yaw) * horizontalDistance,
         1.2 + distance * Math.sin(pitch),
         character.position.z + Math.cos(yaw) * horizontalDistance
       );
-
-      const cameraTarget = new THREE.Vector3(
+      camTarget.current.set(
         character.position.x,
         1.2,
         character.position.z
       );
 
-      camera.position.lerp(
-        cameraPosition,
-        1 - Math.exp(-8 * delta)
-      );
-
-      camera.lookAt(cameraTarget);
+      camera.position.lerp(camPos.current, 1 - Math.exp(-8 * delta));
+      camera.lookAt(camTarget.current);
     } else {
       character.visible = false;
 
-      const cameraPosition = new THREE.Vector3(
+      camPos.current.set(
         character.position.x,
         1.65,
         character.position.z
       );
-
-      const cameraTarget = new THREE.Vector3(
+      camTarget.current.set(
         character.position.x - Math.sin(yaw) * 10 * Math.cos(pitch),
         1.65 + Math.sin(pitch) * 10,
         character.position.z - Math.cos(yaw) * 10 * Math.cos(pitch)
       );
 
-      camera.position.lerp(
-        cameraPosition,
-        1 - Math.exp(-12 * delta)
-      );
-
-      camera.lookAt(cameraTarget);
+      camera.position.lerp(camPos.current, 1 - Math.exp(-12 * delta));
+      camera.lookAt(camTarget.current);
     }
   });
 
@@ -238,4 +243,3 @@ if (moving) {
 }
 
 useGLTF.preload("/models/player.glb");
-        
