@@ -763,6 +763,23 @@ export default function App() {
   const [cameraMode, setCameraMode] = useState<"third" | "first">("third");
   const [hasEntered, setHasEntered] = useState(false);
 
+  // Called from the Enter tap (a user gesture): hide browser bars and
+  // lock to landscape where the browser allows it. Fails silently elsewhere.
+  const enterImmersive = () => {
+    const root = document.documentElement;
+    const orientation = screen.orientation as ScreenOrientation & {
+      lock?: (mode: string) => Promise<void>;
+    };
+
+    const goFullscreen = root.requestFullscreen
+      ? root.requestFullscreen()
+      : Promise.resolve();
+
+    goFullscreen
+      .then(() => orientation.lock?.("landscape"))
+      .catch(() => {});
+  };
+
   const toggleCamera = () => {
     setCameraMode((current) =>
       current === "third" ? "first" : "third"
@@ -818,7 +835,10 @@ export default function App() {
 
             <button
               className="intro-enter"
-              onClick={() => setHasEntered(true)}
+              onClick={() => {
+                enterImmersive();
+                setHasEntered(true);
+              }}
             >
               ENTER THE CITY <span>↗</span>
             </button>
