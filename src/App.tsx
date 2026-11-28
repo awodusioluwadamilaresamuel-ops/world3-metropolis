@@ -1,30 +1,24 @@
-import {
-  useLayoutEffect,
-  useMemo,
-  useRef,
-  useState,
-} from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import Player from "./Player";
 import GameControls from "./GameControls";
 import Pedestrian from "./Pedestrian";
+import { IntroScreen, SelectScreen } from "./Screens";
 import { Canvas, useFrame, useThree } from "@react-three/fiber";
 import { Float, Stars, Text } from "@react-three/drei";
 import * as THREE from "three";
+import {
+  BUILDINGS,
+  CHARACTERS,
+  NPC_TINTS,
+  SKY,
+  TORII_Z,
+  TREES,
+  VENDING,
+  dayState,
+} from "./world";
+import type { BuildingData, Phase } from "./world";
 
-/* ------------------------------------------------------------------ */
-/*  Palette (single place to tune the look; day/night will drive this) */
-/* ------------------------------------------------------------------ */
-const PALETTE = {
-  fogColor: "#2a1650",
-  skyTop: "#050816",
-  skyMid: "#150d38",
-  skyHorizon: "#4a2272",
-  hemiSky: "#7a86ff",
-  hemiGround: "#2a1030",
-  moonLight: "#8fa8ff",
-};
-
-const NEON = ["#ff3d9a", "#3de8ff", "#ffd23d", "#9b6bff", "#ff6b3d"];
+const lerp = THREE.MathUtils.lerp;
 
 function mulberry32(seed: number) {
   let a = seed;
@@ -129,24 +123,64 @@ function getSignTexture(text: string, color: string) {
   return tex;
 }
 
+let shopCache: THREE.CanvasTexture | null = null;
+function getShopTexture() {
+  if (shopCache) return shopCache;
+  const canvas = document.createElement("canvas");
+  canvas.width = 256;
+  canvas.height = 128;
+  const ctx = canvas.getContext("2d")!;
+
+  const g = ctx.createLinearGradient(0, 0, 0, 128);
+  g.addColorStop(0, "#ffe2b0");
+  g.addColorStop(1, "#ff9a4d");
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, 256, 128);
+
+  // Counter band, mullions and frame so it reads as a shop window.
+  ctx.fillStyle = "#3a1a2a";
+  ctx.fillRect(0, 98, 256, 30);
+  ctx.fillStyle = "#2a1224";
+  ctx.fillRect(84, 0, 6, 100);
+  ctx.fillRect(168, 0, 6, 100);
+  ctx.strokeStyle = "#1a0d18";
+  ctx.lineWidth = 10;
+  ctx.strokeRect(5, 5, 246, 118);
+
+  shopCache = new THREE.CanvasTexture(canvas);
+  shopCache.colorSpace = THREE.SRGBColorSpace;
+  return shopCache;
+}
+
 /* ------------------------------------------------------------------ */
-/*  Small reusable glow pieces (fake bloom, zero dependencies)         */
+/*  Glow pieces (fake bloom); they fade out in daylight                */
 /* ------------------------------------------------------------------ */
 function Glow({
   position,
   color,
   size,
   opacity = 0.9,
+  dayKeep = 0.08,
 }: {
   position: [number, number, number];
   color: string;
   size: number;
   opacity?: number;
+  dayKeep?: number;
 }) {
   const map = useMemo(() => getGlowTexture(), []);
+  const material = useRef<THREE.SpriteMaterial>(null);
+
+  useFrame(() => {
+    if (material.current) {
+      material.current.opacity = opacity * lerp(1, dayKeep, dayState.t);
+    }
+  });
+
   return (
     <sprite position={position} scale={[size, size, 1]}>
       <spriteMaterial
+        ref={material}
         map={map}
         color={color}
         transparent
@@ -163,7 +197,7 @@ function LightPool({
   z,
   color,
   size = 6,
-  opacity = 0.5,
+  opacity = 0.55,
 }: {
   x: number;
   z: number;
@@ -172,10 +206,19 @@ function LightPool({
   opacity?: number;
 }) {
   const map = useMemo(() => getGlowTexture(), []);
+  const material = useRef<THREE.MeshBasicMaterial>(null);
+
+  useFrame(() => {
+    if (material.current) {
+      material.current.opacity = opacity * lerp(1, 0, dayState.t);
+    }
+  });
+
   return (
     <mesh rotation={[-Math.PI / 2, 0, 0]} position={[x, 0.14, z]}>
       <planeGeometry args={[size, size]} />
       <meshBasicMaterial
+        ref={material}
         map={map}
         color={color}
         transparent
@@ -187,24 +230,140 @@ function LightPool({
   );
 }
 
+/** Standard slab whose colour blends between night and day. */
+function Slab({
+  position,
+  size,
+  night,
+  day,
+  roughness = 0.85,
+  metalness = 0,
+}: {
+  position: [number, number, number];
+  size: [number, number, number];
+  night: string;
+  day: string;
+  roughness?: number;
+  metalness?: number;
+}) {
+  const material = useRef<THREE.MeshStandardMaterial>(null);
+  const colors = useMemo(
+    () => [new THREE.Color(night), new THREE.Color(day)] as const,
+    [night, day]
+  );
+
+  useFrame(() => {
+    material.current?.color.lerpColors(colors[0], colors[1], dayState.t);
+  });
+
+  return (
+    <mesh position={position}>
+      <boxGeometry args={size} />
+      <meshStandardMaterial
+        ref={material}
+        color={night}
+        roughness={roughness}
+        metalness={metalness}
+      />
+    </mesh>
+  );
+}
+
 /* ------------------------------------------------------------------ */
-/*  Sky: gradient dome + moon, follows the camera                      */
+/*  Day / night controller + sky                                       */
 /* ------------------------------------------------------------------ */
+const _mix = new THREE.Color();
+function mixColor(out: THREE.Color, a: string, b: string, t: number) {
+  out.set(a);
+  return out.lerp(_mix.set(b), t);
+}
+
+function DayNightController({ target }: { target: number }) {
+  const { scene } = useThree();
+  const hemi = useRef<THREE.HemisphereLight>(null);
+  const amb = useRef<THREE.AmbientLight>(null);
+  const dir = useRef<THREE.DirectionalLight>(null);
+  const tmp = useMemo(() => new THREE.Color(), []);
+  const tmp2 = useMemo(() => new THREE.Color(), []);
+
+  useFrame((_, delta) => {
+    dayState.t += (target - dayState.t) * (1 - Math.exp(-1.4 * delta));
+    if (Math.abs(target - dayState.t) < 0.002) dayState.t = target;
+    const t = dayState.t;
+    const n = SKY.night;
+    const d = SKY.day;
+
+    if (scene.fog instanceof THREE.Fog) {
+      mixColor(scene.fog.color, n.fog, d.fog, t);
+      scene.fog.near = lerp(20, 35, t);
+      scene.fog.far = lerp(85, 140, t);
+    }
+    if (scene.background instanceof THREE.Color) {
+      mixColor(scene.background, n.fog, d.fog, t);
+    }
+
+    if (hemi.current) {
+      hemi.current.color.copy(mixColor(tmp, n.hemiSky, d.hemiSky, t));
+      hemi.current.groundColor.copy(
+        mixColor(tmp2, n.hemiGround, d.hemiGround, t)
+      );
+      hemi.current.intensity = lerp(n.hemiI, d.hemiI, t);
+    }
+    if (amb.current) amb.current.intensity = lerp(n.ambI, d.ambI, t);
+    if (dir.current) {
+      dir.current.color.copy(mixColor(tmp, n.dirColor, d.dirColor, t));
+      dir.current.intensity = lerp(n.dirI, d.dirI, t);
+      dir.current.position.set(lerp(-20, 30, t), lerp(30, 45, t), lerp(-25, -40, t));
+    }
+  });
+
+  return (
+    <>
+      <hemisphereLight ref={hemi} args={[SKY.night.hemiSky, SKY.night.hemiGround, 1]} />
+      <ambientLight ref={amb} intensity={0.45} />
+      <directionalLight ref={dir} position={[-20, 30, -25]} intensity={1.4} />
+    </>
+  );
+}
+
+function StarsLayer() {
+  const group = useRef<THREE.Group>(null);
+  useFrame(() => {
+    if (group.current) group.current.visible = dayState.t < 0.5;
+  });
+  return (
+    <group ref={group}>
+      <Stars radius={90} depth={45} count={800} factor={3} fade />
+    </group>
+  );
+}
+
 function SkyDome() {
   const group = useRef<THREE.Group>(null);
+  const moon = useRef<THREE.Group>(null);
+  const sun = useRef<THREE.Group>(null);
   const { camera } = useThree();
+  const tmp = useMemo(() => new THREE.Color(), []);
 
   const uniforms = useMemo(
     () => ({
-      topColor: { value: new THREE.Color(PALETTE.skyTop) },
-      midColor: { value: new THREE.Color(PALETTE.skyMid) },
-      horizonColor: { value: new THREE.Color(PALETTE.skyHorizon) },
+      topColor: { value: new THREE.Color(SKY.night.top) },
+      midColor: { value: new THREE.Color(SKY.night.mid) },
+      horizonColor: { value: new THREE.Color(SKY.night.horizon) },
     }),
     []
   );
 
   useFrame(() => {
     group.current?.position.copy(camera.position);
+    const t = dayState.t;
+    uniforms.topColor.value.set(SKY.night.top).lerp(tmp.set(SKY.day.top), t);
+    uniforms.midColor.value.set(SKY.night.mid).lerp(tmp.set(SKY.day.mid), t);
+    uniforms.horizonColor.value
+      .set(SKY.night.horizon)
+      .lerp(tmp.set(SKY.day.horizon), t);
+    if (moon.current) moon.current.visible = t < 0.5;
+    if (sun.current) sun.current.visible = t >= 0.5;
   });
 
   return (
@@ -232,7 +391,7 @@ function SkyDome() {
               float h = normalize(vPos).y;
               vec3 col = mix(horizonColor, midColor, smoothstep(0.0, 0.28, h));
               col = mix(col, topColor, smoothstep(0.25, 0.8, h));
-              col = mix(col, vec3(0.02, 0.02, 0.05), smoothstep(0.0, -0.25, h));
+              col = mix(col, horizonColor * 0.25, smoothstep(0.0, -0.25, h));
               gl_FragColor = vec4(col, 1.0);
               #include <tonemapping_fragment>
               #include <colorspace_fragment>
@@ -241,11 +400,21 @@ function SkyDome() {
         />
       </mesh>
 
-      <mesh position={[-70, 60, -110]}>
-        <sphereGeometry args={[4, 24, 16]} />
-        <meshBasicMaterial color="#e6ebff" fog={false} toneMapped={false} />
-      </mesh>
-      <Glow position={[-70, 60, -110]} color="#7e8cff" size={46} opacity={0.7} />
+      <group ref={moon} position={[-70, 60, -110]}>
+        <mesh>
+          <sphereGeometry args={[4, 24, 16]} />
+          <meshBasicMaterial color="#e6ebff" fog={false} toneMapped={false} />
+        </mesh>
+        <Glow position={[0, 0, 0]} color="#7e8cff" size={46} opacity={0.7} dayKeep={0} />
+      </group>
+
+      <group ref={sun} position={[60, 70, -100]} visible={false}>
+        <mesh>
+          <sphereGeometry args={[5, 24, 16]} />
+          <meshBasicMaterial color="#fff6d0" fog={false} toneMapped={false} />
+        </mesh>
+        <Glow position={[0, 0, 0]} color="#ffd9a0" size={60} opacity={0.8} dayKeep={1} />
+      </group>
     </group>
   );
 }
@@ -255,6 +424,7 @@ function SkyDome() {
 /* ------------------------------------------------------------------ */
 function Skyline() {
   const ref = useRef<THREE.InstancedMesh>(null);
+  const material = useRef<THREE.MeshStandardMaterial>(null);
 
   const towers = useMemo(() => {
     const rng = mulberry32(7);
@@ -290,7 +460,7 @@ function Skyline() {
     const m = new THREE.Matrix4();
     const q = new THREE.Quaternion();
     const c = new THREE.Color();
-    const tones = ["#0d1230", "#120e2e", "#0a1630", "#161033"];
+    const tones = ["#2b3560", "#33295e", "#223a5e", "#3a2c66"];
     towers.forEach((t, i) => {
       m.compose(
         new THREE.Vector3(t.x, t.h / 2, t.z),
@@ -304,6 +474,13 @@ function Skyline() {
     if (mesh.instanceColor) mesh.instanceColor.needsUpdate = true;
   }, [towers]);
 
+  useFrame(() => {
+    const m = material.current;
+    if (!m) return;
+    m.emissiveIntensity = lerp(0.85, 0.08, dayState.t);
+    m.color.setScalar(lerp(0.5, 1, dayState.t));
+  });
+
   return (
     <>
       <instancedMesh
@@ -313,6 +490,7 @@ function Skyline() {
       >
         <boxGeometry args={[1, 1, 1]} />
         <meshStandardMaterial
+          ref={material}
           color="#ffffff"
           emissive="#ffffff"
           emissiveMap={windowMap}
@@ -330,6 +508,7 @@ function Skyline() {
             color="#ff2a2a"
             size={3.2}
             opacity={0.95}
+            dayKeep={0.3}
           />
         ))}
     </>
@@ -337,20 +516,8 @@ function Skyline() {
 }
 
 /* ------------------------------------------------------------------ */
-/*  Buildings: window texture + shopfront + blade sign + lanterns      */
+/*  Buildings: windows + shopfront + blade sign + lanterns             */
 /* ------------------------------------------------------------------ */
-type BuildingProps = {
-  x: number;
-  z: number;
-  height: number;
-  width: number;
-  depth: number;
-  color: string;
-  style: number;
-  sign?: string;
-  signColor?: string;
-};
-
 function Building({
   x,
   z,
@@ -361,12 +528,16 @@ function Building({
   style,
   sign,
   signColor = "#ff3d9a",
-}: BuildingProps) {
+}: BuildingData) {
   // +1 when the avenue is on the +x side of this building, -1 otherwise.
   const f = x < 0 ? 1 : -1;
+  const shopTexture = useMemo(() => getShopTexture(), []);
 
-  const materials = useMemo(() => {
+  const built = useMemo(() => {
     const base = getWindowTexture(style);
+    const bodyNight = new THREE.Color(color);
+    const bodyDay = new THREE.Color(color).offsetHSL(0, -0.1, 0.34);
+
     const make = (repX: number) => {
       const t = base.clone();
       t.repeat.set(Math.max(1, Math.round(repX)), Math.max(1, height / 7.2));
@@ -386,8 +557,25 @@ function Building({
     });
     const sideX = make(depth / 3.6);
     const sideZ = make(width / 3.6);
-    return [sideX, sideX, roof, roof, sideZ, sideZ];
+    return {
+      list: [sideX, sideX, roof, roof, sideZ, sideZ],
+      walls: [sideX, sideZ],
+      roof,
+      bodyNight,
+      bodyDay,
+      roofNight: new THREE.Color("#10162b"),
+      roofDay: new THREE.Color("#4a5470"),
+    };
   }, [color, depth, width, height, style]);
+
+  useFrame(() => {
+    const t = dayState.t;
+    for (const wall of built.walls) {
+      wall.emissiveIntensity = lerp(1.15, 0.1, t);
+      wall.color.lerpColors(built.bodyNight, built.bodyDay, t);
+    }
+    built.roof.color.lerpColors(built.roofNight, built.roofDay, t);
+  });
 
   const signTex = useMemo(
     () => (sign ? getSignTexture(sign, signColor) : null),
@@ -395,7 +583,10 @@ function Building({
   );
 
   const signH = sign ? Array.from(sign).length * 0.82 + 0.3 : 0;
-  const signY = Math.min(height - signH / 2 - 0.4, 3.6 + (Math.abs(x) % 3) * 0.9);
+  const signY = Math.min(
+    height - signH / 2 - 0.4,
+    3.6 + (Math.abs(x) % 3) * 0.9
+  );
   const signX = f * (width / 2 + 0.28);
   const signZ = depth / 2 - 0.22;
 
@@ -403,20 +594,20 @@ function Building({
     <group position={[x, 0, z]}>
       <mesh
         position={[0, height / 2, 0]}
-        material={materials}
+        material={built.list}
         castShadow
         receiveShadow
       >
         <boxGeometry args={[width, height, depth]} />
       </mesh>
 
-      {/* Shopfront glow + awning on the avenue side */}
+      {/* Shopfront window + awning on the avenue side */}
       <mesh
         position={[f * (width / 2 + 0.03), 0.95, 0]}
         rotation={[0, f * (Math.PI / 2), 0]}
       >
         <planeGeometry args={[depth * 0.8, 1.5]} />
-        <meshBasicMaterial color="#ffb35c" toneMapped={false} />
+        <meshBasicMaterial map={shopTexture} toneMapped={false} />
       </mesh>
       <mesh position={[f * (width / 2 + 0.25), 2.05, 0]}>
         <boxGeometry args={[0.5, 0.12, depth * 0.85]} />
@@ -426,7 +617,7 @@ function Building({
         position={[f * (width / 2 + 0.6), 1.0, 0]}
         color="#ff9a4d"
         size={3.4}
-        opacity={0.55}
+        opacity={0.5}
       />
 
       {/* Paper lanterns beside the door */}
@@ -452,7 +643,12 @@ function Building({
             <planeGeometry args={[0.78, signH]} />
             <meshBasicMaterial map={signTex} toneMapped={false} />
           </mesh>
-          <Glow position={[0, 0, 0]} color={signColor} size={signH * 1.9} opacity={0.45} />
+          <Glow
+            position={[0, 0, 0]}
+            color={signColor}
+            size={signH * 1.9}
+            opacity={0.45}
+          />
         </group>
       )}
 
@@ -462,7 +658,100 @@ function Building({
             <boxGeometry args={[width * 0.45, 0.7, depth * 0.45]} />
             <meshStandardMaterial color="#263e61" metalness={0.8} />
           </mesh>
-          <Glow position={[0, height + 0.9, 0]} color="#ff2a2a" size={1.4} />
+          <Glow
+            position={[0, height + 0.9, 0]}
+            color="#ff2a2a"
+            size={1.4}
+            dayKeep={0.3}
+          />
+        </>
+      )}
+
+      {style === 2 && (
+        <mesh position={[0, height + 0.08, 0]}>
+          <cylinderGeometry args={[width * 0.18, width * 0.35, 0.7, 5]} />
+          <meshBasicMaterial color="#48eaff" toneMapped={false} />
+        </mesh>
+      )}
+    </group>
+  );
+}
+
+function Road({ z }: { z: number }) {
+  return (
+    <group position={[x, 0, z]}>
+      <mesh
+        position={[0, height / 2, 0]}
+        material={built.list}
+        castShadow
+        receiveShadow
+      >
+        <boxGeometry args={[width, height, depth]} />
+      </mesh>
+
+      {/* Shopfront window + awning on the avenue side */}
+      <mesh
+        position={[f * (width / 2 + 0.03), 0.95, 0]}
+        rotation={[0, f * (Math.PI / 2), 0]}
+      >
+        <planeGeometry args={[depth * 0.8, 1.5]} />
+        <meshBasicMaterial map={shopTexture} toneMapped={false} />
+      </mesh>
+      <mesh position={[f * (width / 2 + 0.25), 2.05, 0]}>
+        <boxGeometry args={[0.5, 0.12, depth * 0.85]} />
+        <meshStandardMaterial color="#3a0f2a" roughness={0.7} />
+      </mesh>
+      <Glow
+        position={[f * (width / 2 + 0.6), 1.0, 0]}
+        color="#ff9a4d"
+        size={3.4}
+        opacity={0.5}
+      />
+
+      {/* Paper lanterns beside the door */}
+      {[-1, 1].map((s) => (
+        <mesh
+          key={s}
+          position={[f * (width / 2 + 0.2), 1.65, s * depth * 0.38]}
+          scale={[1, 1.35, 1]}
+        >
+          <sphereGeometry args={[0.13, 10, 8]} />
+          <meshBasicMaterial color="#ff4a2e" toneMapped={false} />
+        </mesh>
+      ))}
+
+      {/* Vertical blade sign (readable from both directions along the street) */}
+      {signTex && (
+        <group position={[signX, signY, signZ]}>
+          <mesh position={[0, 0, 0.01]}>
+            <planeGeometry args={[0.78, signH]} />
+            <meshBasicMaterial map={signTex} toneMapped={false} />
+          </mesh>
+          <mesh position={[0, 0, -0.01]} rotation={[0, Math.PI, 0]}>
+            <planeGeometry args={[0.78, signH]} />
+            <meshBasicMaterial map={signTex} toneMapped={false} />
+          </mesh>
+          <Glow
+            position={[0, 0, 0]}
+            color={signColor}
+            size={signH * 1.9}
+            opacity={0.45}
+          />
+        </group>
+      )}
+
+      {style === 1 && (
+        <>
+          <mesh position={[0, height + 0.35, 0]}>
+            <boxGeometry args={[width * 0.45, 0.7, depth * 0.45]} />
+            <meshStandardMaterial color="#263e61" metalness={0.8} />
+          </mesh>
+          <Glow
+            position={[0, height + 0.9, 0]}
+            color="#ff2a2a"
+            size={1.4}
+            dayKeep={0.3}
+          />
         </>
       )}
 
@@ -479,10 +768,14 @@ function Building({
 function Road({ z }: { z: number }) {
   return (
     <group position={[0, 0, z]}>
-      <mesh position={[0, 0.025, 0]}>
-        <boxGeometry args={[38, 0.06, 4.2]} />
-        <meshStandardMaterial color="#151a2b" roughness={0.4} metalness={0.2} />
-      </mesh>
+      <Slab
+        position={[0, 0.025, 0]}
+        size={[38, 0.06, 4.2]}
+        night="#1f2744"
+        day="#4a5060"
+        roughness={0.4}
+        metalness={0.2}
+      />
 
       {Array.from({ length: 13 }).map((_, i) => (
         <mesh key={i} position={[-17 + i * 2.8, 0.065, 0]}>
@@ -561,6 +854,8 @@ function Tree({
   z: number;
   sakura?: boolean;
 }) {
+  const leaf = sakura ? "#f09abf" : "#1d8a6a";
+  const emissive = sakura ? "#5a1632" : "#041a12";
   return (
     <group position={[x, 0, z]}>
       <mesh position={[0, 0.65, 0]}>
@@ -568,12 +863,30 @@ function Tree({
         <meshStandardMaterial color="#755039" />
       </mesh>
 
-      <mesh position={[0, 1.65, 0]}>
-        <icosahedronGeometry args={[sakura ? 0.95 : 0.8, 1]} />
+      <mesh position={[0, 1.7, 0]}>
+        <icosahedronGeometry args={[sakura ? 0.8 : 0.8, 1]} />
         <meshStandardMaterial
-          color={sakura ? "#f09abf" : "#176f64"}
-          emissive={sakura ? "#5a1632" : "#000000"}
-          emissiveIntensity={sakura ? 0.6 : 0}
+          color={leaf}
+          emissive={emissive}
+          emissiveIntensity={sakura ? 0.25 : 0.3}
+          roughness={0.9}
+        />
+      </mesh>
+      <mesh position={[0.45, 1.4, 0.2]}>
+        <icosahedronGeometry args={[0.5, 1]} />
+        <meshStandardMaterial
+          color={leaf}
+          emissive={emissive}
+          emissiveIntensity={sakura ? 0.25 : 0.3}
+          roughness={0.9}
+        />
+      </mesh>
+      <mesh position={[-0.4, 1.5, -0.2]}>
+        <icosahedronGeometry args={[0.45, 1]} />
+        <meshStandardMaterial
+          color={leaf}
+          emissive={emissive}
+          emissiveIntensity={sakura ? 0.25 : 0.3}
           roughness={0.9}
         />
       </mesh>
@@ -621,12 +934,6 @@ function Torii({ z }: { z: number }) {
       ))}
 
       <Glow position={[0, 3.6, 0.4]} color="#ff4a2e" size={10} opacity={0.35} />
-      <pointLight
-        position={[0, 3.2, 2]}
-        color="#ff5a3c"
-        intensity={10}
-        distance={14}
-      />
     </group>
   );
 }
@@ -634,33 +941,24 @@ function Torii({ z }: { z: number }) {
 /* ------------------------------------------------------------------ */
 /*  City                                                               */
 /* ------------------------------------------------------------------ */
-function City() {
-  const buildings: BuildingProps[] = [
-    { x: -7, z: -15, height: 9, width: 2.5, depth: 2.7, color: "#142d49", style: 0, sign: "拉麺", signColor: NEON[0] },
-    { x: -12, z: -6, height: 13, width: 3, depth: 3, color: "#1b3152", style: 1, sign: "居酒屋", signColor: NEON[1] },
-    { x: -7, z: 5, height: 7, width: 2.5, depth: 2.7, color: "#173e52", style: 2, sign: "薬局", signColor: NEON[2] },
-    { x: -12, z: 15, height: 11, width: 3, depth: 3, color: "#182747", style: 0, sign: "寿司", signColor: NEON[3] },
-    { x: 7, z: -15, height: 12, width: 2.8, depth: 3, color: "#182b4c", style: 2, sign: "焼肉", signColor: NEON[4] },
-    { x: 12, z: -6, height: 8, width: 3, depth: 3, color: "#123b50", style: 0, sign: "喫茶", signColor: NEON[2] },
-    { x: 7, z: 5, height: 14, width: 2.7, depth: 2.8, color: "#20294d", style: 1, sign: "酒場", signColor: NEON[0] },
-    { x: 12, z: 15, height: 9, width: 3, depth: 3, color: "#172f49", style: 2, sign: "旅館", signColor: NEON[1] },
-    { x: -17, z: -3, height: 6, width: 2.5, depth: 3, color: "#182c45", style: 0 },
-    { x: 17, z: 7, height: 7, width: 2.5, depth: 3, color: "#17354b", style: 1 },
-  ];
-
+function City({ isDay }: { isDay: boolean }) {
   return (
     <>
       {/* City ground */}
       <mesh rotation={[-Math.PI / 2, 0, 0]} position={[0, -0.12, 0]}>
         <planeGeometry args={[400, 400]} />
-        <meshStandardMaterial color="#0a0a1a" roughness={0.95} />
+        <GroundMaterial />
       </mesh>
 
       {/* Central avenue */}
-      <mesh position={[0, 0.02, 0]}>
-        <boxGeometry args={[5.4, 0.08, 48]} />
-        <meshStandardMaterial color="#151a2b" roughness={0.35} metalness={0.2} />
-      </mesh>
+      <Slab
+        position={[0, 0.02, 0]}
+        size={[5.4, 0.08, 48]}
+        night="#1f2744"
+        day="#4a5060"
+        roughness={0.35}
+        metalness={0.2}
+      />
 
       {/* Avenue lane markings */}
       {Array.from({ length: 20 }).map((_, i) => (
@@ -672,10 +970,14 @@ function City() {
 
       {/* Sidewalks */}
       {[-1, 1].map((side) => (
-        <mesh key={side} position={[side * 3.5, 0.04, 0]}>
-          <boxGeometry args={[1.3, 0.18, 48]} />
-          <meshStandardMaterial color="#39495b" roughness={0.9} />
-        </mesh>
+        <Slab
+          key={side}
+          position={[side * 3.5, 0.04, 0]}
+          size={[1.3, 0.18, 48]}
+          night="#4b5d78"
+          day="#a9b2bd"
+          roughness={0.9}
+        />
       ))}
 
       {/* Intersecting roads */}
@@ -683,7 +985,7 @@ function City() {
       <Road z={10} />
 
       {/* Buildings */}
-      {buildings.map((building, i) => (
+      {BUILDINGS.map((building, i) => (
         <Building key={i} {...building} />
       ))}
 
@@ -691,20 +993,21 @@ function City() {
       <Skyline />
 
       {/* Landmark at the end of the avenue */}
-      <Torii z={-21.5} />
+      <Torii z={TORII_Z} />
 
-      {/* City pedestrians */}
-      <Pedestrian x={-3.5} z={-18} speed={1.1} direction={1} color="#ff8a65" />
-      <Pedestrian x={3.5} z={-10} speed={0.9} direction={1} color="#5b9cff" />
-      <Pedestrian x={-3.5} z={0} speed={1.0} direction={-1} color="#d58cff" />
-      <Pedestrian x={3.5} z={12} speed={1.2} direction={-1} color="#f3c969" />
-      <Pedestrian x={-3.5} z={19} speed={0.85} direction={1} color="#64d6a5" />
-      <Pedestrian x={3.5} z={-3} speed={1.05} direction={-1} color="#e98bba" />
+      {/* NPCs: same rigged model as the main character */}
+      <Pedestrian x={-3.5} z={-18} speed={1.1} direction={1} tint={NPC_TINTS[0]} />
+      <Pedestrian x={3.5} z={-10} speed={1.0} direction={1} tint={NPC_TINTS[1]} />
+      <Pedestrian x={-3.5} z={2} speed={1.2} direction={-1} tint={NPC_TINTS[2]} />
+      <Pedestrian x={3.5} z={12} speed={1.1} direction={-1} tint={NPC_TINTS[3]} />
+      <Pedestrian x={-3.5} z={19} speed={0.9} direction={1} tint={NPC_TINTS[4]} />
+      <Pedestrian x={3.5} z={-3} speed={1.15} direction={-1} tint={NPC_TINTS[5]} />
 
       {/* Streetlights (emissive + glow; no real lights, so it stays fast on phones) */}
       {[-1, 1].flatMap((side) =>
         [-18, -9, 0, 9, 18].map((z, i) => {
-          const color = (i + (side > 0 ? 1 : 0)) % 2 === 0 ? "#57edff" : "#ff5fb0";
+          const color =
+            (i + (side > 0 ? 1 : 0)) % 2 === 0 ? "#57edff" : "#ff5fb0";
           return (
             <group key={`${side}-${z}`}>
               <Streetlight x={side * 4.15} z={z} color={color} />
@@ -715,53 +1018,70 @@ function City() {
       )}
 
       {/* Vending machines */}
-      {[
-        { x: -5.35, z: -12, c: "#7df9ff" },
-        { x: 5.35, z: -1.5, c: "#ff8ad0" },
-        { x: -5.35, z: 9, c: "#ffd86a" },
-        { x: 5.35, z: 19, c: "#7df9ff" },
-      ].map((v) => (
+      {VENDING.map((v) => (
         <VendingMachine key={`${v.x}-${v.z}`} x={v.x} z={v.z} color={v.c} />
       ))}
 
       {/* Green spaces (every other tree is a cherry blossom) */}
-      {[-1, 1].flatMap((side) =>
-        [-16, -5, 6, 17].map((z, i) => (
-          <Tree
-            key={`${side}-${z}`}
-            x={side * 5.2}
-            z={z}
-            sakura={(i + (side > 0 ? 1 : 0)) % 2 === 0}
-          />
-        ))
-      )}
+      {TREES.map((t) => (
+        <Tree key={`${t.x}-${t.z}`} x={t.x} z={t.z} sakura={t.sakura} />
+      ))}
 
-      {/* City landmark */}
+      {/* Welcome sign */}
       <Float speed={1} floatIntensity={0.2}>
         <Text
-          position={[0, 7, -1]}
-          fontSize={0.55}
-          color="#53eaff"
+          position={[0, 7.4, -1]}
+          fontSize={0.46}
+          maxWidth={8}
+          textAlign="center"
+          color="#ffffff"
           anchorX="center"
-          outlineWidth={0.015}
-          outlineColor="#071425"
+          anchorY="middle"
+          outlineWidth={0.035}
+          outlineColor="#5b2bd0"
         >
-          WORLD³
+          Welcome to Dray&rsquo;s World
         </Text>
-        <Glow position={[0, 7, -1.2]} color="#33d6ff" size={6} opacity={0.35} />
+        <Glow
+          position={[0, 7.4, -1.2]}
+          color="#8f6bff"
+          size={9}
+          opacity={isDay ? 0.0 : 0.4}
+          dayKeep={0.2}
+        />
       </Float>
 
-      <Stars radius={90} depth={45} count={800} factor={3} fade />
+      <StarsLayer />
     </>
   );
 }
 
+function GroundMaterial() {
+  const material = useRef<THREE.MeshStandardMaterial>(null);
+  const colors = useMemo(
+    () => [new THREE.Color("#12162e"), new THREE.Color("#7d8794")] as const,
+    []
+  );
+  useFrame(() => {
+    material.current?.color.lerpColors(colors[0], colors[1], dayState.t);
+  });
+  return <meshStandardMaterial ref={material} color="#12162e" roughness={0.95} />;
+}
+
+/* ------------------------------------------------------------------ */
+/*  App                                                                */
+/* ------------------------------------------------------------------ */
 export default function App() {
   const joystick = useRef({ x: 0, y: 0 });
   const cameraLook = useRef({ yaw: 0.685, pitch: 0.34 });
 
   const [cameraMode, setCameraMode] = useState<"third" | "first">("third");
-  const [hasEntered, setHasEntered] = useState(false);
+  const [phase, setPhase] = useState<Phase>("intro");
+  const [characterId, setCharacterId] = useState(CHARACTERS[0].id);
+  const [isDay, setIsDay] = useState(false);
+
+  const character =
+    CHARACTERS.find((c) => c.id === characterId) ?? CHARACTERS[0];
 
   // Called from the Enter tap (a user gesture): hide browser bars and
   // lock to landscape where the browser allows it. Fails silently elsewhere.
@@ -781,9 +1101,7 @@ export default function App() {
   };
 
   const toggleCamera = () => {
-    setCameraMode((current) =>
-      current === "third" ? "first" : "third"
-    );
+    setCameraMode((current) => (current === "third" ? "first" : "third"));
   };
 
   return (
@@ -794,70 +1112,54 @@ export default function App() {
           dpr={[1, 1.5]}
           gl={{ antialias: true, powerPreference: "high-performance" }}
         >
-          <color attach="background" args={[PALETTE.fogColor]} />
-          <fog attach="fog" args={[PALETTE.fogColor, 20, 85]} />
+          <color attach="background" args={[SKY.night.fog]} />
+          <fog attach="fog" args={[SKY.night.fog, 20, 85]} />
 
+          <DayNightController target={isDay ? 1 : 0} />
           <SkyDome />
-          <hemisphereLight
-            args={[PALETTE.hemiSky, PALETTE.hemiGround, 0.75]}
-          />
-          <ambientLight intensity={0.22} />
-          <directionalLight
-            position={[-20, 30, -25]}
-            color={PALETTE.moonLight}
-            intensity={0.9}
-          />
 
-          <City />
+          <City isDay={isDay} />
 
           <Player
-  cameraMode={cameraMode}
-  joystick={joystick}
-  cameraLook={cameraLook}
-/>
+            cameraMode={cameraMode}
+            joystick={joystick}
+            cameraLook={cameraLook}
+            phase={phase}
+            character={character}
+          />
         </Canvas>
       </div>
 
-      {!hasEntered && (
-        <section className="intro-screen">
-          <div className="intro-content">
-            <p className="intro-kicker">A WORLD WITHOUT LIMITS</p>
-
-            <h1 className="intro-title">
-              WORLD<span>³</span>
-            </h1>
-
-            <p className="intro-copy">
-              A city waiting to be lived in.
-              <br />
-              Your story starts here.
-            </p>
-
-            <button
-              className="intro-enter"
-              onClick={() => {
-                enterImmersive();
-                setHasEntered(true);
-              }}
-            >
-              ENTER THE CITY <span>↗</span>
-            </button>
-          </div>
-
-          <div className="intro-footer">
-            NEON METROPOLIS
-            <span>AN OPEN WORLD EXPERIENCE</span>
-          </div>
-        </section>
+      {phase === "intro" && (
+        <IntroScreen
+          onEnter={() => {
+            enterImmersive();
+            setPhase("select");
+          }}
+        />
       )}
 
-      {hasEntered && (
+      {phase === "select" && (
+        <SelectScreen
+          characters={CHARACTERS}
+          selectedId={characterId}
+          onSelect={setCharacterId}
+          isDay={isDay}
+          onSetDay={setIsDay}
+          onStart={() => setPhase("playing")}
+          onBack={() => setPhase("intro")}
+        />
+      )}
+
+      {phase === "playing" && (
         <GameControls
-  joystick={joystick}
-  cameraLook={cameraLook}
-  cameraMode={cameraMode}
-  onToggleCamera={toggleCamera}
-/>
+          joystick={joystick}
+          cameraLook={cameraLook}
+          cameraMode={cameraMode}
+          onToggleCamera={toggleCamera}
+          isDay={isDay}
+          onToggleTime={() => setIsDay((d) => !d)}
+        />
       )}
     </main>
   );
