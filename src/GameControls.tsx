@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { MoonIcon, SunIcon } from "./icons";
 
 type CameraMode = "third" | "first";
 
@@ -15,11 +16,13 @@ type GameControlsProps = {
   cameraLook: CameraLookRef;
   cameraMode: CameraMode;
   onToggleCamera: () => void;
+  isDay: boolean;
+  onToggleTime: () => void;
 };
 
 const BASE_RADIUS = 64; // matches .joystick-base size (128px)
 const MAX_DISTANCE = 46; // how far the knob can travel
-const RUN_RING = 0.85; // keep in sync with RUN_START in Player.tsx
+const RUN_RING = 0.92; // keep in sync with RUN_START in Player.tsx
 
 function PersonIcon() {
   return (
@@ -56,6 +59,8 @@ export default function GameControls({
   cameraLook,
   cameraMode,
   onToggleCamera,
+  isDay,
+  onToggleTime,
 }: GameControlsProps) {
   const activeJoystickPointer = useRef<number | null>(null);
   const activeLookPointer = useRef<number | null>(null);
@@ -233,6 +238,16 @@ export default function GameControls({
         >
           <EyeIcon />
         </span>
+      </button>
+
+      {/* Day / night switch */}
+      <button
+        type="button"
+        className="time-switch"
+        onClick={onToggleTime}
+        aria-label={isDay ? "Switch to night" : "Switch to day"}
+      >
+        {isDay ? <SunIcon /> : <MoonIcon />}
       </button>
 
       {showHint && (
