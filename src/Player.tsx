@@ -19,11 +19,12 @@ type PlayerProps = {
 };
 
 // Tuning
-const WALK_SPEED = 4.2;
-const RUN_SPEED = 7.5;
-const RUN_JOYSTICK_THRESHOLD = 0.85; // push joystick near the edge to run
-const WALK_ANIM_BASE_SPEED = 1.6; // world speed the walk clip looks right at
-const RUN_ANIM_BASE_SPEED = 4.5; // world speed the run clip looks right at
+const WALK_SPEED = 2.6; // top walking speed (was 4.2: felt too fast)
+const RUN_SPEED = 5.2; // sprint speed
+const JOYSTICK_DEADZONE = 0.12; // ignore tiny thumb jitter
+const RUN_START = 0.85; // joystick strength where walk blends into run
+const WALK_ANIM_BASE_SPEED = 2.0; // world speed the walk clip looks right at
+const RUN_ANIM_BASE_SPEED = 4.6; // world speed the run clip looks right at
 // If your model walks backwards, change to Math.PI.
 const MODEL_FACING_OFFSET = 0;
 
@@ -98,34 +99,44 @@ export default function Player({
     forward.current.set(-Math.sin(yaw), 0, -Math.cos(yaw));
     right.current.crossVectors(forward.current, UP).normalize();
 
-    // Keyboard + joystick input.
-    let inputX =
-      (keys.current.KeyD || keys.current.ArrowRight ? 1 : 0) -
-      (keys.current.KeyA || keys.current.ArrowLeft ? 1 : 0) +
-      joystick.current.x;
+    // Input: joystick wins, keyboard is a desktop fallback (Shift = run).
+    const jx = joystick.current.x;
+    const jy = -joystick.current.y; // screen-down is +y, so invert
+    const joyLen = Math.min(Math.hypot(jx, jy), 1);
 
-    let inputForward =
-      (keys.current.KeyW || keys.current.ArrowUp ? 1 : 0) -
-      (keys.current.KeyS || keys.current.ArrowDown ? 1 : 0) -
-      joystick.current.y; // screen-down is +y, so invert
+    let inputX = 0;
+    let inputForward = 0;
+    let strength = 0; // 0..1 after deadzone
 
-    // No faster diagonals.
-    const inputLength = Math.hypot(inputX, inputForward);
-    if (inputLength > 1) {
-      inputX /= inputLength;
-      inputForward /= inputLength;
+    if (joyLen > 0) {
+      inputX = jx / Math.hypot(jx, jy);
+      inputForward = jy / Math.hypot(jx, jy);
+      strength =
+        joyLen < JOYSTICK_DEADZONE
+          ? 0
+          : (joyLen - JOYSTICK_DEADZONE) / (1 - JOYSTICK_DEADZONE);
+    } else {
+      const kx =
+        (keys.current.KeyD || keys.current.ArrowRight ? 1 : 0) -
+        (keys.current.KeyA || keys.current.ArrowLeft ? 1 : 0);
+      const kf =
+        (keys.current.KeyW || keys.current.ArrowUp ? 1 : 0) -
+        (keys.current.KeyS || keys.current.ArrowDown ? 1 : 0);
+      const kLen = Math.hypot(kx, kf);
+      if (kLen > 0) {
+        inputX = kx / kLen;
+        inputForward = kf / kLen;
+        strength = keys.current.ShiftLeft || keys.current.ShiftRight ? 1 : 0.7;
+      }
     }
-    const inputMagnitude = Math.min(inputLength, 1);
 
-    // Run with Shift (desktop) or by pushing the joystick near its edge (phone).
-    const running =
-      keys.current.ShiftLeft ||
-      keys.current.ShiftRight ||
-      inputMagnitude > RUN_JOYSTICK_THRESHOLD;
-
-    // Analog speed: light push = slow walk, full push = faster.
-    const maxSpeed = running ? RUN_SPEED : WALK_SPEED;
-    const targetSpeed = maxSpeed * (running ? 1 : Math.max(inputMagnitude, 0));
+    // Gentle response curve: small pushes = slow walk, edge of the stick = run.
+    const walkT = Math.min(strength / 0.8, 1);
+    const walkSpeed = WALK_SPEED * Math.pow(walkT, 1.35);
+    const runBlend = THREE.MathUtils.smoothstep(strength, RUN_START, 1);
+    const targetSpeed = THREE.MathUtils.lerp(walkSpeed, RUN_SPEED, runBlend);
+    const running = runBlend > 0.5;
+    const inputMagnitude = strength;
 
     desiredVelocity.current
       .copy(right.current)
