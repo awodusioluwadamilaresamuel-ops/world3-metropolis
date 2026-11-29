@@ -4,7 +4,20 @@ import { useAnimations, useGLTF } from "@react-three/drei";
 import { clone } from "three/examples/jsm/utils/SkeletonUtils.js";
 import * as THREE from "three";
 import type { CharacterDef, Phase } from "./world";
-import { clipCameraLine, dayState, resolveCollisions } from "./world";
+import {
+  DISCOVERIES,
+  ROUTE,
+  clipCameraLine,
+  dayState,
+  discover,
+  districtAt,
+  gameState,
+  groundY,
+  playerPos,
+  resolveCollisions,
+  setDistrict,
+  xLimit,
+} from "./world";
 
 type CameraMode = "third" | "first";
 
@@ -196,19 +209,40 @@ export default function Player({
     const prevX = character.position.x;
     const prevZ = character.position.z;
 
-    character.position.x = THREE.MathUtils.clamp(
-      character.position.x + velocity.current.x * delta,
-      -20,
-      20
-    );
     character.position.z = THREE.MathUtils.clamp(
       character.position.z + velocity.current.z * delta,
-      -24,
-      24
+      ROUTE.zMin,
+      ROUTE.zMax
+    );
+    const limit = xLimit(character.position.z);
+    character.position.x = THREE.MathUtils.clamp(
+      character.position.x + velocity.current.x * delta,
+      -limit,
+      limit
     );
 
     // Solid buildings and props: slide along them instead of walking through.
     resolveCollisions(character.position, PLAYER_RADIUS, 0);
+
+    // Follow the ground (shrine stairs), smoothly.
+    const targetY = groundY(character.position.x, character.position.z);
+    character.position.y +=
+      (targetY - character.position.y) * Math.min(1, 14 * delta);
+
+    // Share position with the HUD/world, track district + discoveries.
+    playerPos.copy(character.position);
+    if (live) {
+      setDistrict(districtAt(character.position.z).id);
+      for (const d of DISCOVERIES) {
+        if (gameState.found.has(d.id)) continue;
+        if (d.kind === "echo" && dayState.t > 0.4) continue;
+        const dist = Math.hypot(
+          character.position.x - d.x,
+          character.position.z - d.z
+        );
+        if (dist < d.radius) discover(d.id);
+      }
+    }
 
     // Use the real displacement as speed so the walk animation stops at walls.
     if (delta > 0.0001) {
@@ -267,7 +301,7 @@ export default function Player({
       if (toCam.lengthSq() > 0.0001) toCam.normalize().multiplyScalar(1.6);
       rim.current.position.set(
         character.position.x + toCam.x,
-        2.6,
+        character.position.y + 2.6,
         character.position.z + toCam.z
       );
       rim.current.intensity = THREE.MathUtils.lerp(8, 1.2, dayState.t);
@@ -319,10 +353,10 @@ export default function Player({
       const distance = 6;
       const horizontalDistance = distance * Math.cos(pitch);
 
-      head.current.set(character.position.x, 1.2, character.position.z);
+      head.current.set(character.position.x, character.position.y + 1.2, character.position.z);
       camWanted.current.set(
         character.position.x + Math.sin(yaw) * horizontalDistance,
-        1.2 + distance * Math.sin(pitch),
+        character.position.y + 1.2 + distance * Math.sin(pitch),
         character.position.z + Math.cos(yaw) * horizontalDistance
       );
 
@@ -338,12 +372,12 @@ export default function Player({
 
       camWanted.current.set(
         character.position.x,
-        1.65,
+        character.position.y + 1.65,
         character.position.z
       );
       head.current.set(
         character.position.x - Math.sin(yaw) * 10 * Math.cos(pitch),
-        1.65 + Math.sin(pitch) * 10,
+        character.position.y + 1.65 + Math.sin(pitch) * 10,
         character.position.z - Math.cos(yaw) * 10 * Math.cos(pitch)
       );
 
